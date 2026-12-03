@@ -1,0 +1,23 @@
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ruff (scripts/)
+        run: pipx run ruff==0.17.6 check scripts
+      - name: Syntax-check the viewer's inline JavaScript
+        run: |
+          python3 - <<'PY'
+          import re, pathlib
+          html = pathlib.Path("docs/index.html").read_text()
+          js = re.findall(r"<script(?![^>]*src)[^>]*>(.*?)</script>", html, re.S)
+          pathlib.Path("inline.js").write_text("\n;\n".join(js))
+          PY
+          node --check inline.js

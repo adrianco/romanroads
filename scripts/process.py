@@ -290,4 +290,4 @@ manifest["core_bytes"] = core
 print(f"\n  TOTAL GeoJSON: {total/1024/1024:.2f} MiB "
       f"(loaded at start: {core/1024/1024:.2f} MiB; on demand: {(total-core)/1024/1024:.2f} MiB)")
 print(f"  page load is {'UNDER' if core < 5*1024*1024 else 'OVER'} the ~5 MB single-page threshold")
-print(f"\n  Wrote manifest.json")
+print("\n  Wrote manifest.json")

@@ -85,7 +85,7 @@ def read_level(cog, li):
     grid = np.full((down * L["TH"], across * L["TW"]), np.nan, dtype=np.float32)
     total = 0
     for row in range(down):
-        i0, i1 = row * across, row * across + across - 1
+        i0 = row * across
         cols = [c for c in range(across) if counts[i0 + c]]
         if not cols:
             continue

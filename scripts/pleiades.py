@@ -51,7 +51,7 @@ def norm(s):
 GENERIC_LATIN = {"col", "colonia", "portus", "castra", "castrum", "statio", "mansio", "civitas",
                  "municipium", "vicus", "ad"}
 GENERIC_MODERN = {"roman", "fort", "fortlet", "fortress", "camp", "camps", "castle", "hill", "hillfort",
-                  "fort", "villa", "settlement", "vicus", "site", "temporary", "signal", "station",
+                  "villa", "settlement", "vicus", "site", "temporary", "signal", "station",
                   "possible", "the", "of", "at", "near", "nr", "and", "ancient", "bath", "baths",
                   "farm", "town", "city", "colonia", "civitas", "amphitheatre", "amphitheater"}
 # Latin endings differ between sources (BOMIVM vs Itinerary 'Bomio', NIDVM vs 'Nido')
