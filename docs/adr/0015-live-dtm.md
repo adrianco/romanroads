@@ -1,6 +1,7 @@
 # 0015 — Live 1 m DTM: shading in the browser, 1 m 3D terrain, road profiles
 
-**Status:** Accepted (issue #3, phase 1: England). Zooms here are tile zooms; the panel quotes them one lower, as map zooms ([0020](0020-zoom-readout.md)).
+**Status:** Accepted (issue #3, phase 1: England). Caching and the EA's rate limit amended by
+[0017](0017-wales-cog-and-ea-limits.md) and [0021](0021-caching-and-ea-lockouts.md). Zooms here are tile zooms; the panel quotes them one lower, as map zooms ([0020](0020-zoom-readout.md)).
 
 ## Context
 Issue #3 pointed to [LiDAR Lens](https://lidarlens.sarsen.org/) (Tim Daw,
@@ -111,6 +112,9 @@ protocols (`maplibregl.addProtocol`), like the retry fix.
   a shared cache. The concurrency cap, the in-memory cache and dropping
   unwanted tiles keep this down. The WCS's rate limits are undocumented.
   Phase 2's relay would also give a shared edge cache.
+  - *Since [0021](0021-caching-and-ea-lockouts.md):* blocks are also kept
+    on disk in each browser (Cache Storage), so revisits cost the EA nothing.
+    There is still no shared cache.
 - On high-DPI screens MapLibre asks for the next zoom up (z16 view → z17
   tiles), which is more requests per view.
 - Not ported from LiDAR Lens: the drag lens, auto-contrast, colour ramps,

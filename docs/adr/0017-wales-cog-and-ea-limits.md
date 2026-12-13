@@ -1,7 +1,8 @@
 # 0017 — Wales from DataMapWales' COG; living with the EA's rate limit
 
 **Status:** Accepted (issue #3, phase 2). Supersedes the Wales section of
-[0006](0006-lidar-hillshade.md); amends [0015](0015-live-dtm.md).
+[0006](0006-lidar-hillshade.md); amends [0015](0015-live-dtm.md). The back-off and caching are
+amended by [0021](0021-caching-and-ea-lockouts.md).
 Zooms here are tile zooms; the panel quotes them one lower, as map zooms ([0020](0020-zoom-readout.md)).
 
 ## Context
@@ -76,6 +77,10 @@ Zooms here are tile zooms; the panel quotes them one lower, as map zooms ([0020]
    - **Back-off:** at most 3 in flight, each with a 15 s timeout. After any
      failure, every request waits 2 s, doubling up to 30 s. A tile still wanted
      after 6 tries fails.
+     - *Since [0021](0021-caching-and-ea-lockouts.md):* two refusals in a row
+       count as a lockout, which lasts minutes. Then tiles show the EA's
+       ready-shaded tile at once, one request at a time probes, the back-off
+       goes up to 2 minutes, and the map shows a note with a guess at the wait.
    - **Recovery:** once the map is idle and the back-off has passed, the
      sources are given a new URL (`&e=n`). Failed tiles are then requested
      again; tiles already loaded re-shade from memory.

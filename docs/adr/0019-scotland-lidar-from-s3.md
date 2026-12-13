@@ -1,7 +1,8 @@
 # 0019 — Scotland: LiDAR read from the portal's open-data bucket, terrain tiles between
 
 **Status:** Accepted. Supersedes the Scotland section of [0006](0006-lidar-hillshade.md);
-extends [0017](0017-wales-cog-and-ea-limits.md).
+extends [0017](0017-wales-cog-and-ea-limits.md). Header and tile reads are kept between visits
+since [0021](0021-caching-and-ea-lockouts.md).
 
 ## Context
 A user noticed that Scotland had "a white background", unlike England and Wales. On
@@ -77,7 +78,9 @@ A user noticed that Scotland had "a white background", unlike England and Wales.
 4. **Where Scotland stops:**
    - **England:** cut out wherever the EA's ready-shaded tile for the same tile has data, so the
      two never overlap. The EA's tiles can't be cached (`no-store`) and count towards its rate
-     limit. So that tile is fetched only for tiles that can reach England: three boxes round the
+     limit. *(Corrected by [0021](0021-caching-and-ea-lockouts.md): the ready-shaded tiles send
+     `max-age=120`, aren't rate-limited, and are now kept on disk. Only the WCS's raw heights are
+     limited.)* So that tile is fetched only for tiles that can reach England: three boxes round the
      border from the Solway to the Tweed.
    - **Ireland and Man:** a latitude/longitude rule leaves out Northern Ireland, Donegal and the
      Isle of Man (all south of 55.45°N and west of 5.45–5.95°W) and keeps Kintyre and Islay.

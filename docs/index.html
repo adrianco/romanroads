@@ -71,6 +71,10 @@
   #results small { color: var(--muted); display: block; }
   .zoom-readout { background: #fff; color: #333; font: 11px/1.4 system-ui, sans-serif; padding: 2px 4px;
     border-radius: 4px; box-shadow: 0 0 0 2px rgba(0,0,0,.1); text-align: center; min-width: 29px; }
+  .ea-limit { background: #fff4d6; color: #4a3500; font: 11px/1.35 system-ui, sans-serif; padding: 5px 7px; max-width: 210px;
+    border-radius: 4px; box-shadow: 0 0 0 2px rgba(180,120,0,.35); }
+  .ea-limit[hidden] { display: none; }
+  .ea-limit small { color: #6b5520; }
   #results div.none { cursor: default; color: var(--muted); }
   .pc-marker { width: 18px; height: 18px; border-radius: 50% 50% 50% 0; transform: rotate(-45deg);
     background: #1565c0; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.4); margin-bottom: 6px; }
@@ -339,8 +343,10 @@ maplibregl.addProtocol("retry", async (params, abortController) => {
   const url = params.url.replace(/^retry:\/\//, "https://");
   if (!url.startsWith(EA_WMS.split("?")[0])) return { data: await fetchRetry(url, abortController.signal) };
   // EA tiles near the Scottish border are shared with Scotland's England mask (eaAlpha)
+  // the ready-shaded tiles are kept between visits (the EA's own headers allow only 2 minutes)
   const t = eaTileOf(url);
-  const data = tileMayBeEngland(t.z, t.x, t.y) ? await eaWmsTile(t.z, t.x, t.y) : await fetchRetry(url, abortController.signal);
+  const data = tileMayBeEngland(t.z, t.x, t.y) ? await eaWmsTile(t.z, t.x, t.y)
+    : await stored("wms", `${t.z}/${t.x}/${t.y}`, () => fetchRetry(url, abortController.signal));
   return { data: await maskEaTile(data, t) };
 });
 
@@ -441,6 +447,46 @@ const AWS_TERRARIUM = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/"
 const MERC = 20037508.342789244, EARTH_R = 6378137, RAD = Math.PI / 180;
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const abortError = () => new DOMException("tile no longer needed", "AbortError");
+
+// --- Bytes kept between visits (ADR 0021) ---------------------------------------
+// Source bytes that cost a request to the EA, or a round trip for a header, are also kept in the
+// browser's Cache Storage, so a reload, a revisit or panning back reads them from disk. Each kind
+// has its own cache, trimmed oldest first past its limit; entries are refetched after STORE_DAYS.
+// Where Cache Storage is missing (an insecure page, some private windows) everything still works,
+// uncached.
+const STORE_DAYS = 30, STORE_LIMIT = { ea: 100, wms: 3000, head: 1000, data: 600 };   // ~320 + 130 + 64 + ≤300 MB
+const stores = new Map(), storeTrims = {};
+function storeOpen(kind) {
+  if (!stores.has(kind)) stores.set(kind, (self.caches ? caches.open(`rr-${kind}-v1`) : Promise.reject(new Error("no Cache Storage"))).catch(() => null));
+  return stores.get(kind);
+}
+const storeUrl = (kind, key) => `${location.origin}/rr-cache/${kind}/${encodeURIComponent(key)}`;
+async function storeGet(kind, key) {
+  const c = await storeOpen(kind);
+  try {
+    const r = c && await c.match(storeUrl(kind, key));
+    if (r && Date.now() - Number(r.headers.get("x-saved")) < STORE_DAYS * 864e5) return await r.arrayBuffer();
+  } catch { /* unreadable: fetch afresh */ }
+  return null;
+}
+async function storePut(kind, key, buf) {
+  const c = await storeOpen(kind);
+  if (!c) return;
+  try { await c.put(storeUrl(kind, key), new Response(buf.slice(0), { headers: { "x-saved": String(Date.now()) } })); } catch { return; }   // quota: skip
+  clearTimeout(storeTrims[kind]);
+  storeTrims[kind] = setTimeout(async () => {
+    try { const keys = await c.keys(); for (const k of keys.slice(0, Math.max(0, keys.length - STORE_LIMIT[kind]))) await c.delete(k); } catch { /* next time */ }
+  }, 5000);
+}
+// make()'s bytes (ArrayBuffer or Uint8Array), from the store if there, else made and stored
+async function stored(kind, key, make) {
+  const hit = await storeGet(kind, key);
+  if (hit) return hit;
+  let buf = await make();
+  if (buf instanceof Uint8Array) buf = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+  storePut(kind, key, buf);
+  return buf;
+}
 
 const tileBox = (z, x, y) => { const s = 2 * MERC / 2 ** z; return { minx: -MERC + x * s, maxy: MERC - y * s, size: s }; };
 const mercLat = (my) => (2 * Math.atan(Math.exp(my / EARTH_R)) - Math.PI / 2) * 180 / Math.PI;
@@ -562,31 +608,100 @@ function sampleGrid(data, W, H, fc, fr) {
 // in 4×4 blocks, a few at a time, each with a timeout; and after a failure every request waits,
 // longer each time. One tile takes 1.7 s, a 2×2 block 2.8 s and a 4×4 block 6.3 s (3.2 MB), so
 // a screen at any zoom is 2–6 requests instead of 20–30, which leaves room under the limit to pan.
-const EA_N = 4, EA_CONCURRENCY = 3, EA_TIMEOUT_MS = 15000, EA_TRIES = 6, EA_BLOCK_CACHE = 8;
+const EA_N = 4, EA_CONCURRENCY = 3, EA_TIMEOUT_MS = 15000, EA_TRIES = 6, EA_BLOCK_CACHE = 12;
 const EA_BG = 256 * EA_N + 2 * DTM_PAD;   // a block's grid: N×N tiles plus the margin
 let eaActive = 0, eaInFlight = 0, eaPauseUntil = 0, eaBackoff = 0;
 const eaQueue = [], eaBlocks = new Map();
 const eaSlot = () => new Promise(r => { if (eaActive < EA_CONCURRENCY) { eaActive++; r(); } else eaQueue.push(r); });
 const eaRelease = () => { const next = eaQueue.shift(); if (next) next(); else eaActive--; };
 
+// Being refused (ADR 0021). Once the limit trips it lasts minutes, not seconds (over 20 minutes on
+// 2026-12-12, even after 5 minutes without a request), and refused requests may keep it going. So after two refusals in a row the viewer
+// counts as limited: tiles that need the EA show its ready-shaded tile straight away, one request
+// at a time probes, at most every EA_MAX_BACKOFF_MS, and the map shows how long it has been and a guess at how long is left. The guess is the median of the
+// lockouts this browser has seen end (kept in localStorage), or EA_LOCKOUT_GUESS_MS before any.
+// A request that times out (the WCS sometimes never answers) isn't a refusal.
+const EA_MAX_BACKOFF_MS = 120000, EA_LOCKOUT_GUESS_MS = 30 * 60000, EA_LOCKOUT_KEY = "rr-ea-lockouts";
+let eaRefusals = 0, eaRefusedSince = 0, eaLastRefusal = 0, eaProbing = false;
+const eaLimited = () => eaRefusals >= 2;
+// The state is shared with reloads and other tabs, which would otherwise start with a burst
+// (only while the last refusal is recent)
+const EA_STATE_KEY = "rr-ea-limit";
+try {
+  const st = JSON.parse(localStorage.getItem(EA_STATE_KEY));
+  if (st && Date.now() - st.last < 2 * EA_MAX_BACKOFF_MS) ({ refusals: eaRefusals, since: eaRefusedSince, last: eaLastRefusal, pause: eaPauseUntil, backoff: eaBackoff } = st);
+} catch { /* none */ }
+function eaSaveState() {
+  try {
+    if (eaRefusals) localStorage.setItem(EA_STATE_KEY, JSON.stringify({ refusals: eaRefusals, since: eaRefusedSince, last: eaLastRefusal, pause: eaPauseUntil, backoff: eaBackoff }));
+    else localStorage.removeItem(EA_STATE_KEY);
+  } catch { /* storage unavailable */ }
+}
+function eaLockoutGuess() {
+  let seen = [];
+  try { seen = JSON.parse(localStorage.getItem(EA_LOCKOUT_KEY)) || []; } catch { /* none yet */ }
+  if (!seen.length) return EA_LOCKOUT_GUESS_MS;
+  const s = [...seen].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)];
+}
+function eaAnswered() {
+  if (eaLimited()) {
+    try {
+      const seen = JSON.parse(localStorage.getItem(EA_LOCKOUT_KEY) || "[]");
+      seen.push(Date.now() - eaRefusedSince);
+      localStorage.setItem(EA_LOCKOUT_KEY, JSON.stringify(seen.slice(-8)));
+    } catch { /* storage unavailable */ }
+  }
+  eaRefusals = 0; eaRefusedSince = 0; eaBackoff = 0;
+  eaSaveState(); showEaLimit();
+}
+
 async function fetchEa(url, wanted) {
   let lastError;
-  for (let attempt = 0; attempt < EA_TRIES; attempt++) {
+  for (let attempt = 0; attempt < EA_TRIES;) {
     const wait = eaPauseUntil - Date.now();
-    if (wait > 0) { dtmStatus(); await sleep(wait); }
+    // while limited, don't queue: the tile shows ready-shaded now, and the recovery asks again
+    // once the wait is over, when one request probes
+    if (eaLimited() && (wait > 0 || eaProbing)) throw lastError || new Error("EA rate limit");
+    if (wait > 0) { dtmStatus(); await sleep(wait); continue; }
     if (!wanted()) throw abortError();
+    const probe = eaLimited();
+    if (probe) eaProbing = true;
+    attempt++;
+    let refused = true;
     try {
       const r = await fetch(url, { signal: AbortSignal.timeout(EA_TIMEOUT_MS) });
       if (r.ok) {
         const buf = await r.arrayBuffer(), magic = new Uint8Array(buf, 0, 2);
-        if (magic[0] === magic[1] && (magic[0] === 0x49 || magic[0] === 0x4d)) { eaBackoff = 0; return buf; }
+        if (magic[0] === magic[1] && (magic[0] === 0x49 || magic[0] === 0x4d)) { eaAnswered(); return buf; }
         lastError = new Error("WCS answered without a TIFF");
       } else lastError = new Error(`HTTP ${r.status}`);
-    } catch (err) { lastError = err; }
-    eaBackoff = Math.min(30000, Math.max(2000, eaBackoff * 2));
+    } catch (err) { lastError = err; refused = err.name !== "TimeoutError"; }
+    finally { if (probe) eaProbing = false; }
+    if (refused) { if (!eaRefusals++) eaRefusedSince = Date.now(); eaLastRefusal = Date.now(); }
+    eaBackoff = Math.min(eaLimited() ? EA_MAX_BACKOFF_MS : 30000, Math.max(2000, eaBackoff * 2));
     eaPauseUntil = Math.max(eaPauseUntil, Date.now() + eaBackoff * (0.75 + Math.random() / 2));
+    eaSaveState(); showEaLimit();
   }
   throw lastError;
+}
+
+// The tell-tale on the map (top right, under the zoom): shown while the EA is refusing, in either
+// LiDAR mode, since 3D terrain and profiles use the WCS too
+let eaLimitEl = null, eaLimitTimer = null;
+const mmss = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ""}`; };
+const roughly = (ms) => ms < 90000 ? "under 2 min" : `about ${Math.round(ms / 60000)} min`;
+function showEaLimit() {
+  if (!eaLimitEl) return;
+  clearTimeout(eaLimitTimer);
+  // hidden once nothing has been refused for a while: nothing here is asking the EA any more
+  if (!eaLimited() || Date.now() - eaLastRefusal > 2 * EA_MAX_BACKOFF_MS) { eaLimitEl.hidden = true; return; }
+  const now = Date.now(), so = now - eaRefusedSince, guess = eaLockoutGuess(), left = guess - so, next = eaPauseUntil - now;
+  eaLimitEl.hidden = false;
+  eaLimitEl.innerHTML = `<b>EA rate limit</b><br>England's live heights refused for ${mmss(so)}. ` +
+    (left > 0 ? `Usually lifts after ${roughly(guess)}: maybe ${roughly(left)} more.` : `Taking longer than usual (${roughly(guess)}).`) +
+    `<br><small>${eaProbing ? "Trying now…" : next > 0 ? `Next try in ${mmss(next)}.` : "Waiting to try again."} Ready-shaded tiles and coarser terrain stand in meanwhile.</small>`;
+  eaLimitTimer = setTimeout(showEaLimit, 1000);
 }
 
 // One N×N block of tiles at zoom z, as heights on an EA_BG² grid. Dropped before it's requested if
@@ -598,25 +713,32 @@ function eaBlock(z, bx, by) {
   blk = { askers: new Set() };
   const wanted = () => [...blk.askers].some(e => e.waiters > 0);
   blk.promise = (async () => {
-    await eaSlot();
-    let started = false;
-    try {
-      if (!wanted()) throw abortError();
-      started = true; eaInFlight++; dtmStatus();
-      const b = tileBox(z, EA_N * bx, EA_N * by), res = b.size / 256, pad = DTM_PAD * res, span = EA_N * b.size;
-      const coslat = Math.cos(mercLat(b.maxy - span / 2) * RAD);
-      const scale = Math.min(1, 1 / coslat / res);   // native cells are 1 m on the ground
-      const url = EA_WCS + `&subset=X(${(b.minx - pad).toFixed(2)},${(b.minx + span + pad).toFixed(2)})` +
-        `&subset=Y(${(b.maxy - span - pad).toFixed(2)},${(b.maxy + pad).toFixed(2)})&scaleFactor=${scale.toFixed(6)}`;
-      const t = await decodeTiff(await fetchEa(url, wanted));
-      const h = new Float32Array(EA_BG * EA_BG);
-      for (let j = 0; j < EA_BG; j++) {
-        const fr = (b.maxy + pad - (j + 0.5) * res - t.y0) / t.dy - 0.5;
-        for (let i = 0; i < EA_BG; i++)
-          h[j * EA_BG + i] = sampleGrid(t.data, t.W, t.H, (b.minx - pad + (i + 0.5) * res - t.x0) / t.dx - 0.5, fr);
-      }
-      return h;
-    } finally { if (started) eaInFlight--; eaRelease(); dtmStatus(); }
+    const b = tileBox(z, EA_N * bx, EA_N * by), res = b.size / 256, pad = DTM_PAD * res, span = EA_N * b.size;
+    const coslat = Math.cos(mercLat(b.maxy - span / 2) * RAD);
+    const scale = Math.min(1, 1 / coslat / res);   // native cells are 1 m on the ground
+    const url = EA_WCS + `&subset=X(${(b.minx - pad).toFixed(2)},${(b.minx + span + pad).toFixed(2)})` +
+      `&subset=Y(${(b.maxy - span - pad).toFixed(2)},${(b.maxy + pad).toFixed(2)})&scaleFactor=${scale.toFixed(6)}`;
+    // kept between visits: a block from disk spends none of the EA's allowance
+    const storeKey = `${EA_N}x${DTM_PAD}/${key}`;
+    let buf = await storeGet("ea", storeKey);
+    if (!buf) {
+      await eaSlot();
+      let started = false;
+      try {
+        if (!wanted()) throw abortError();
+        started = true; eaInFlight++; dtmStatus();
+        buf = await fetchEa(url, wanted);
+        storePut("ea", storeKey, buf);
+      } finally { if (started) eaInFlight--; eaRelease(); dtmStatus(); }
+    }
+    const t = await decodeTiff(buf);
+    const h = new Float32Array(EA_BG * EA_BG);
+    for (let j = 0; j < EA_BG; j++) {
+      const fr = (b.maxy + pad - (j + 0.5) * res - t.y0) / t.dy - 0.5;
+      for (let i = 0; i < EA_BG; i++)
+        h[j * EA_BG + i] = sampleGrid(t.data, t.W, t.H, (b.minx - pad + (i + 0.5) * res - t.x0) / t.dx - 0.5, fr);
+    }
+    return h;
   })().catch(err => { if (eaBlocks.get(key) === blk) eaBlocks.delete(key); throw err; });
   eaBlocks.set(key, blk);
   if (eaBlocks.size > EA_BLOCK_CACHE) eaBlocks.delete(eaBlocks.keys().next().value);
@@ -656,10 +778,14 @@ const rangeRead = (url, start, end, region) => withRetry(async () => {
     throw new Error(`HTTP ${r.status}`);
   } finally { inFlight[region]--; dtmStatus(); }
 });
-const fetchRange = (start, end) => rangeRead(walesCogUrl, start, end, "wales");
 
 let cogPromise = null;
-const cogInfo = () => cogPromise || (cogPromise = fetchRange(0, 65535).then(parseCog).catch(err => { cogPromise = null; throw err; }));
+// Kept between visits: headers and tile indexes ("head": 64 KB reads whose round trips add up) and
+// the tiles themselves ("data", by byte range: the same view asks for the same runs again)
+const storedRange = (url, start, end, region, kind = "head") =>
+  stored(kind, `${url}#${start}-${end}`, () => rangeRead(url, start, end, region)).then(b => new Uint8Array(b));
+const fetchRange = (start, end) => storedRange(walesCogUrl, start, end, "wales", "data");
+const cogInfo = () => cogPromise || (cogPromise = storedRange(walesCogUrl, 0, 65535, "wales").then(parseCog).catch(err => { cogPromise = null; throw err; }));
 function parseCog(u8) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), le = dv.getUint16(0) === 0x4949;
   if (dv.getUint16(2, le) !== 43) throw new Error("expected a BigTIFF");
@@ -695,7 +821,7 @@ async function idxEntries(cog, li, which, from, to) {
   const t = cog.levels[li][which], out = [];
   for (let blk = Math.floor(from / IDX_BLOCK); blk <= Math.floor(to / IDX_BLOCK); blk++) {
     const first = blk * IDX_BLOCK, last = Math.min(t.count, first + IDX_BLOCK) - 1;
-    const bytes = await cached(cogIdx, `${li}/${which}/${blk}`, 64, () => fetchRange(t.at + first * t.size, t.at + (last + 1) * t.size - 1));
+    const bytes = await cached(cogIdx, `${li}/${which}/${blk}`, 64, () => storedRange(walesCogUrl, t.at + first * t.size, t.at + (last + 1) * t.size - 1, "wales"));
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     for (let i = Math.max(from, blk * IDX_BLOCK); i <= Math.min(to, blk * IDX_BLOCK + IDX_BLOCK - 1); i++) {
       const o = (i - blk * IDX_BLOCK) * t.size;
@@ -873,7 +999,7 @@ const scotIndex = () => scotIdxP || (scotIdxP = fetch("data/scot-lidar.json").th
   return files;
 }).catch(err => { scotIdxP = null; throw err; }));
 
-const s3Range = (url, start, end) => rangeRead(url, start, end, "scot");
+const s3Range = (url, start, end) => storedRange(url, start, end, "scot", "data");
 
 // TIFF LZW (MSB-first codes, with the TIFF "early change" of code width)
 function lzwDecode(src, outLen) {
@@ -908,11 +1034,11 @@ function lzwDecode(src, outLen) {
 
 // A file's header: its levels (full resolution, then overviews) with their tile or strip index
 const scotHeaders = new Map();
-const scotHeader = (url) => cached(scotHeaders, url, 400, () => s3Range(url, 0, 65535).then(u8 => parseScotTiff(url, u8)));
+const scotHeader = (url) => cached(scotHeaders, url, 400, () => storedRange(url, 0, 65535, "scot").then(u8 => parseScotTiff(url, u8)));
 async function parseScotTiff(url, u8) {
   const more = async (end) => {   // the header reaches past what was read
     if (end <= u8.length) return;
-    const extra = await s3Range(url, u8.length, end + 65535), joined = new Uint8Array(u8.length + extra.length);
+    const extra = await storedRange(url, u8.length, end + 65535, "scot"), joined = new Uint8Array(u8.length + extra.length);
     joined.set(u8); joined.set(extra, u8.length); u8 = joined;
   };
   const dv = () => new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -1064,8 +1190,14 @@ const tileMayBeEngland = (z, x, y) => { const t = tileLonLat(z, x, y); return EN
 const eaWmsCache = new Map(), eaAlphaCache = new Map();
 const eaWmsTile = (z, x, y) => cached(eaWmsCache, `${z}/${x}/${y}`, 64, () => {
   const b = tileBox(z, x, y);
-  return fetchRetry(EA_WMS.replace("{bbox-epsg-3857}", [b.minx, b.maxy - b.size, b.minx + b.size, b.maxy].join(",")));
+  return stored("wms", `${z}/${x}/${y}`, () => fetchRetry(EA_WMS.replace("{bbox-epsg-3857}", [b.minx, b.maxy - b.size, b.minx + b.size, b.maxy].join(","))));
 });
+// The EA's ready-shaded tile with Wales cut out: the live layer shows it in England while the WCS
+// is refusing, until the recovery below asks again
+async function eaReadyTile(z, x, y) {
+  const b = tileBox(z, x, y);
+  return maskEaTile(await eaWmsTile(z, x, y), { z, x, y, minx: b.minx, miny: b.maxy - b.size, maxx: b.minx + b.size, maxy: b.maxy });
+}
 const eaAlpha = (z, x, y) => cached(eaAlphaCache, `${z}/${x}/${y}`, 64, async () => alphaOf((await pngPixels(await eaWmsTile(z, x, y))).data));
 
 // The terrain tiles are smoother than LiDAR, so their shading flattens as the view zooms out. Their
@@ -1190,7 +1322,11 @@ async function awsHeights(z, x, y) {
 async function demHeights(z, x, y, signal) {
   let h = null;
   if (tileWanted(z, x, y, false)) {
-    const t = await dtmTile(Math.min(z, DTM_MAX_Z), x, y, signal);
+    let t = { empty: true };
+    try { t = await dtmTile(Math.min(z, DTM_MAX_Z), x, y, signal); } catch (err) {
+      if (err?.name === "AbortError") throw err;
+      noteFailure(err);   // the EA refused: AWS terrain until the recovery asks again
+    }
     if (!t.empty) {
       h = new Float32Array(65536);
       for (let j = 0; j < 256; j++) h.set(t.h.subarray((j + DTM_PAD) * DTM_GRID + DTM_PAD, (j + DTM_PAD) * DTM_GRID + DTM_PAD + 256), j * 256);
@@ -1319,7 +1455,11 @@ maplibregl.addProtocol("dtm", async (params, abortController) => {
     const t = await dtmTile(z, x, y, abortController.signal, skipEa);
     if (t.blank) return { data: await blank() };
     return { data: await toPng(shadeTile(t.hs ? { ...t, h: t.hs } : t, o)) };   // hs: Scotland's gaps filled from terrain
-  } catch (err) { noteFailure(err); throw err; }
+  } catch (err) {
+    noteFailure(err);
+    if (err?.name === "AbortError" || !tileInEngland(z, x, y)) throw err;
+    return { data: await eaReadyTile(z, x, y) };   // the EA refused: ready-shaded until it answers again
+  }
 });
 
 // 3D terrain: terrarium-encoded tiles, LiDAR heights from tile zoom 13 (England, Wales, Scottish surveys)
@@ -1353,7 +1493,8 @@ function showDtmStatus() {
   const z = Math.round(map.getZoom() + 1), ea = eaInFlight + eaQueue.length, wait = Math.ceil((eaPauseUntil - Date.now()) / 1000);
   const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
   const when = `Wales from zoom ${mapZoomFor(WALES_MIN_Z)}, England from ${mapZoomFor(DTM_MIN_Z)}, Scottish LiDAR from ${mapZoomFor(SCOT_LIDAR_MIN_Z)}`;
-  if (ea && wait > 0) el.textContent = `The EA is limiting requests: waiting ${wait} s, then fetching ${plural(ea, "block")} of heights…`;
+  if (eaLimited()) el.textContent = `The EA is refusing requests for heights (see the note on the map). ${plural(ea, "block")} waiting; England shows ready-shaded meanwhile.`;
+  else if (ea && wait > 0) el.textContent = `The EA is limiting requests: waiting ${wait} s, then fetching ${plural(ea, "block")} of heights…`;
   else if (ea || inFlight.wales || inFlight.scot) el.textContent = "Fetching heights: " +
     [ea && `${plural(ea, "block")} from the EA`, inFlight.wales && "Wales", inFlight.scot && "Scotland"].filter(Boolean).join(", ") + "…";
   else if (z < DTM_MIN_Z) el.textContent = `Live LiDAR: ${when}. Until then England and Wales are ready-shaded, and Scotland is shaded from coarser terrain.`;
@@ -1588,6 +1729,18 @@ map.addControl({
   },
   onRemove() {},
 }, "top-right");   // under the zoom buttons: the panel can cover the bottom-left corner
+// The EA's rate limit, while it's refusing (showEaLimit)
+map.addControl({
+  onAdd() {
+    eaLimitEl = document.createElement("div");
+    eaLimitEl.className = "maplibregl-ctrl ea-limit";
+    eaLimitEl.setAttribute("role", "status");
+    eaLimitEl.hidden = true;
+    showEaLimit();
+    return eaLimitEl;
+  },
+  onRemove() {},
+}, "top-right");
 
 // ---------------------------------------------------------------------------
 // Data layers

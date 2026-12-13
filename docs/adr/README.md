@@ -25,3 +25,4 @@ context, decision, and consequences. Status is `Accepted` unless noted.
 | [0018](0018-postcode-search.md) | Postcode search through postcodes.io (full postcodes, districts, partial codes); only real postcode areas are sent |
 | [0019](0019-scotland-lidar-from-s3.md) | Scotland: LiDAR range-read from the portal's open-data bucket and shaded in the browser; AWS terrain tiles between and zoomed out (the server-side shading broke) |
 | [0020](0020-zoom-readout.md) | Show the map's zoom level under the zoom buttons; every zoom quoted to users is a map zoom (code thresholds stay in tile zoom) |
+| [0021](0021-caching-and-ea-lockouts.md) | Keep fetched LiDAR bytes in Cache Storage between visits; treat EA refusals as a lockout (ready-shaded stand-ins, one probe, 2 min back-off) with a tell-tale and wait estimate on the map; heights not kept in the repo |
