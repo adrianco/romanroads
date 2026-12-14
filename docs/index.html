@@ -71,9 +71,17 @@
   #results small { color: var(--muted); display: block; }
   .zoom-readout { background: #fff; color: #333; font: 11px/1.4 system-ui, sans-serif; padding: 2px 4px;
     border-radius: 4px; box-shadow: 0 0 0 2px rgba(0,0,0,.1); text-align: center; min-width: 29px; }
-  .ea-limit { background: #fff4d6; color: #4a3500; font: 11px/1.35 system-ui, sans-serif; padding: 5px 7px; max-width: 210px;
+  .ea-limit { background: #fff4d6; color: #4a3500; font: 11px/1.4 system-ui, sans-serif;
     border-radius: 4px; box-shadow: 0 0 0 2px rgba(180,120,0,.35); }
-  .ea-limit[hidden] { display: none; }
+  .ea-limit[hidden], .ea-limit [hidden], .ea-limit .ea-icon[hidden] { display: none; }
+  .ea-limit .ea-icon { display: block; width: 29px; height: 29px; border: 0; background: none; padding: 0;
+    font-size: 16px; line-height: 29px; cursor: pointer; }
+  .ea-limit .ea-body { width: 260px; max-width: calc(100vw - 80px); max-height: 60vh; overflow: auto; padding: 6px 8px 7px; }
+  .ea-limit .ea-head { display: flex; align-items: baseline; gap: 6px; margin-bottom: 3px; }
+  .ea-limit .ea-head button { margin-left: auto; border: 0; background: none; color: inherit; font-size: 16px;
+    line-height: 1; cursor: pointer; padding: 0 2px; }
+  .ea-limit p { margin: 4px 0 0; }
+  .ea-limit .ea-now { font-weight: 600; }
   .ea-limit small { color: #6b5520; }
   #results div.none { cursor: default; color: var(--muted); }
   .pc-marker { width: 18px; height: 18px; border-radius: 50% 50% 50% 0; transform: rotate(-45deg);
@@ -691,16 +699,34 @@ async function fetchEa(url, wanted) {
 let eaLimitEl = null, eaLimitTimer = null;
 const mmss = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ""}`; };
 const roughly = (ms) => ms < 90000 ? "under 2 min" : `about ${Math.round(ms / 60000)} min`;
+// The note opens by itself only the first time this browser meets a lockout; after that it
+// stays as an hourglass, and is opened from it
+const EA_NOTE_KEY = "rr-ea-note";
+let eaNoteOpen = false;
+function eaNoteToggle(open) {
+  eaNoteOpen = open;
+  try { localStorage.setItem(EA_NOTE_KEY, open ? "open" : "closed"); } catch { /* storage unavailable */ }
+  showEaLimit();
+}
 function showEaLimit() {
   if (!eaLimitEl) return;
   clearTimeout(eaLimitTimer);
   // hidden once nothing has been refused for a while: nothing here is asking the EA any more
   if (!eaLimited() || Date.now() - eaLastRefusal > 2 * EA_MAX_BACKOFF_MS) { eaLimitEl.hidden = true; return; }
+  if (eaLimitEl.hidden) {   // a lockout starts being shown
+    let seen = null;
+    try { seen = localStorage.getItem(EA_NOTE_KEY); } catch { /* none */ }
+    eaNoteOpen = seen === null || seen === "open";
+  }
   const now = Date.now(), so = now - eaRefusedSince, guess = eaLockoutGuess(), left = guess - so, next = eaPauseUntil - now;
+  const wait = left > 0 ? `Usually lifts after ${roughly(guess)}: maybe ${roughly(left)} more.` : `Taking longer than usual (${roughly(guess)}).`;
+  const $q = (sel) => eaLimitEl.querySelector(sel);
   eaLimitEl.hidden = false;
-  eaLimitEl.innerHTML = `<b>EA rate limit</b><br>England's live heights refused for ${mmss(so)}. ` +
-    (left > 0 ? `Usually lifts after ${roughly(guess)}: maybe ${roughly(left)} more.` : `Taking longer than usual (${roughly(guess)}).`) +
-    `<br><small>${eaProbing ? "Trying now…" : next > 0 ? `Next try in ${mmss(next)}.` : "Waiting to try again."} Ready-shaded tiles and coarser terrain stand in meanwhile.</small>`;
+  $q(".ea-icon").hidden = eaNoteOpen;
+  $q(".ea-body").hidden = !eaNoteOpen;
+  $q(".ea-icon").title = `Environment Agency rate limit: England's live LiDAR paused for ${mmss(so)}. ${wait} Click for details.`;
+  $q(".ea-now").textContent = `Refused for ${mmss(so)}. ${wait}`;
+  $q(".ea-next").textContent = eaProbing ? "Asking again now…" : next > 0 ? `Asking again in ${mmss(next)}.` : "Asking again once the map needs it.";
   eaLimitTimer = setTimeout(showEaLimit, 1000);
 }
 
@@ -1493,7 +1519,7 @@ function showDtmStatus() {
   const z = Math.round(map.getZoom() + 1), ea = eaInFlight + eaQueue.length, wait = Math.ceil((eaPauseUntil - Date.now()) / 1000);
   const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
   const when = `Wales from zoom ${mapZoomFor(WALES_MIN_Z)}, England from ${mapZoomFor(DTM_MIN_Z)}, Scottish LiDAR from ${mapZoomFor(SCOT_LIDAR_MIN_Z)}`;
-  if (eaLimited()) el.textContent = `The EA is refusing requests for heights (see the note on the map). ${plural(ea, "block")} waiting; England shows ready-shaded meanwhile.`;
+  if (eaLimited()) el.textContent = `The Environment Agency (EA) is rationing requests for heights: see the ⏳ on the map. England shows ready-shaded meanwhile.`;
   else if (ea && wait > 0) el.textContent = `The EA is limiting requests: waiting ${wait} s, then fetching ${plural(ea, "block")} of heights…`;
   else if (ea || inFlight.wales || inFlight.scot) el.textContent = "Fetching heights: " +
     [ea && `${plural(ea, "block")} from the EA`, inFlight.wales && "Wales", inFlight.scot && "Scotland"].filter(Boolean).join(", ") + "…";
@@ -1734,8 +1760,27 @@ map.addControl({
   onAdd() {
     eaLimitEl = document.createElement("div");
     eaLimitEl.className = "maplibregl-ctrl ea-limit";
-    eaLimitEl.setAttribute("role", "status");
     eaLimitEl.hidden = true;
+    eaLimitEl.innerHTML = `
+      <button class="ea-icon" type="button" aria-label="Environment Agency rate limit: details">⏳</button>
+      <div class="ea-body" role="status">
+        <div class="ea-head"><span>⏳</span><b>Environment Agency rate limit</b>
+          <button type="button" aria-label="Close to an hourglass" title="Close to an hourglass">×</button></div>
+        <p>England's live 1 m LiDAR heights come free from the Environment Agency (EA), through its Web
+          Coverage Service (WCS). Like many free public data services it rations requests: after about
+          10–15 in a minute from one network it refuses all of them for a while, and doesn't say how long.</p>
+        <p class="ea-now"></p>
+        <p><small class="ea-next"></small></p>
+        <p>Meanwhile England shows the EA's ready-shaded hillshade (one fixed sun, not your settings), and
+          3D terrain and elevation profiles use coarser (~30 m) terrain. The live tiles replace them by
+          themselves once the EA answers again.</p>
+        <p><small>Your browser keeps what it has already fetched for 30 days (up to ~0.8 GB), so places
+          you've seen load from your own disk next time and don't count against the limit. The
+          "ready-shaded" LiDAR source doesn't use the rationed service at all. The guess at the wait is
+          learnt from lockouts this browser has seen end.</small></p>
+      </div>`;
+    eaLimitEl.querySelector(".ea-icon").addEventListener("click", () => eaNoteToggle(true));
+    eaLimitEl.querySelector(".ea-head button").addEventListener("click", () => eaNoteToggle(false));
     showEaLimit();
     return eaLimitEl;
   },

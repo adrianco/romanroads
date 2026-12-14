@@ -78,15 +78,25 @@ that meant more requests to a WCS that rations them.
      Older state still makes the next request a single probe.
 3. **A tell-tale on the map**, top right under the zoom readout, while the EA is refusing (in
    either LiDAR mode):
-   - How long it has refused so far, and a guess at how long is left.
-   - When the next try is.
-   - That ready-shaded tiles and coarser terrain are standing in.
+   - **The note** says, with no acronym left unexpanded:
+     - that England's live heights come free from the Environment Agency's Web Coverage Service,
+       which rations requests per network and doesn't say for how long;
+     - how long it has refused so far, a guess at how long is left, and when it will ask again;
+     - what stands in meanwhile (the ready-shaded hillshade, and coarser terrain for 3D and
+       profiles), and that the live tiles replace them by themselves;
+     - that the browser keeps what it has fetched for 30 days, so places already seen don't count
+       against the limit, and that the ready-shaded source doesn't use the rationed service.
+   - **Closing it** (×) leaves an hourglass (⏳) the size of a map button. Its tooltip gives the
+     wait, and clicking it opens the note again.
+     - *Why:* the first version was always open, and a user found it blocked the view.
+     - The note opens by itself only the first time a browser meets a lockout. After that it
+       starts as whichever the user chose last (`rr-ea-note` in localStorage).
 
    The guess is the median of the lockouts this browser has seen end (the last 8, in
    localStorage), and 30 minutes before it has seen any. A lockout is timed from the first
-   refusal to the first answer, so time spent not asking makes it look longer. The note hides once
-   nothing has been refused for 4 minutes, as when the view has left England. The panel's status
-   line refers to it.
+   refusal to the first answer, so time spent not asking makes it look longer. The tell-tale hides
+   once nothing has been refused for 4 minutes, as when the view has left England. The panel's
+   status line points to the ⏳.
 4. **Not in the repository, for now.** Keeping EA heights in `docs/` for the roads' footprint
    was considered:
    - **Size:** a 256 px tile of heights to 1 cm is ~50–100 KB compressed. Tile zoom 13 alone is
@@ -109,6 +119,9 @@ that meant more requests to a WCS that rations them.
   +27 s.
 - **Reloading while limited:** 1 request to the WCS, against 4 before the state was kept. The
   ready-shaded tiles came from disk.
+- **The note, with a lockout faked in localStorage (1280 × 800):** it opened on the first
+  lockout, 260 px wide beside the zoom buttons. Closing it left the ⏳, with the wait in its
+  tooltip, and remembered the choice.
 - **Rough Castle, reloaded:** no requests to the Scottish bucket (99 on the first load, as well as
   24 headers already kept from an earlier one).
 
